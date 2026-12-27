@@ -3,13 +3,17 @@ from __future__ import annotations
 from dataclasses import asdict
 import importlib.metadata
 import random
+from pathlib import Path
+import fcntl
 from contextlib import nullcontext
 import json
 import time
 
-from .common import ROOT, empty_dir, write_json, append_json, sha
+from .checkpoints import load_window, python_state, restore_window, save_window
+from .common import ROOT, atomic_json, read_json, empty_dir, write_json, append_json, sha
 from .environment import TrafficEnvironment, cluster_features
 from .branches import branch_pool
+from .inlet import InletVisits
 from .credit import Collector, StateClusters, joint_sample
 from .policy import LLMPolicy, ScriptedPolicy
 
@@ -29,14 +33,8 @@ def manifest(config, kind):
             versions[package] = importlib.metadata.version(package)
         except importlib.metadata.PackageNotFoundError:
             versions[package] = None
-    files = sorted((ROOT / "tsc_experiments").glob("*.py")) + [
-        ROOT / "scripts" / name
-        for name in (
-            "tsc_experiment.py",
-            "cpu_upstream_baselines.py",
-            "cityflow_diagnostic.py",
-        )
-    ]
+    files = sorted((ROOT / "tsc_experiments").glob("*.py"))
+    files.append(ROOT / "scripts/tsc_experiment.py")
     files += [
         ROOT / "vendor/LLMTSCS" / name
         for name in (
@@ -98,9 +96,11 @@ def evaluate(
         for junction in env.env.list_intersection:
             junction.dic_vehicle_arrive_leave_time = {
                 vehicle: {"enter_time": start_time, "leave_time": env.np.nan}
-                for vehicle, arrival in junction.dic_vehicle_arrive_leave_time.items()
-                if env.np.isnan(arrival["leave_time"])
+                # The upstream single-visit ledger can mark live IDs as departed.
+                # Retain shadows for the simulator's bookkeeping, filter at scoring.
+                for vehicle in junction.list_lane_vehicle_current_step_in
             }
+    inlet = InletVisits(env)
     started = time.perf_counter()
     measurements, invalid, decisions = [], 0, 0
     calls0 = getattr(policy, "calls", 0)
@@ -115,7 +115,7 @@ def evaluate(
             actions, responses = joint_sample(env, policy, greedy=True)
             invalid += sum(r.action is None for r in responses)
         decisions += len(env.names)
-        step = env.step(actions)
+        step = env.step(actions, observer=inlet.observe)
         measurements.append(step)
         append_json(
             out / "decisions.jsonl",
@@ -141,18 +141,21 @@ def evaluate(
         "generated_tokens": getattr(policy, "generated_tokens", 0) - tokens0,
         **(run_metadata or {}),
     }
-    write_json(out / "metrics.json", result)
+    result.update(inlet.metrics(result["ATT"]))
+    write_json(out / "inlet_visits.json", inlet.ledger())
     write_json(out / "arrivals.json", env.arrivals())
     write_json(
         out / "manifest.json",
         {
             **manifest(config, "closed-loop evaluation"),
             **env.provenance,
-            "metric_note": "ATT: upstream intersection arrival/leave sum per vehicle, horizon censored; "
+            "metric_note": "inlet_ATT: sum of all controlled-inlet visits per vehicle; "
+            "ATT: upstream intersection arrival/leave sum per vehicle, horizon censored; "
             "AWT: sampled active-stop timer mean; AQL: sampled NETWORK total queue; "
             "training fork outcomes are never included in these metrics",
         },
     )
+    atomic_json(out / "metrics.json", result)
     return result
 
 
@@ -167,13 +170,24 @@ def training_environment(config, output, seed, name):
 def validation_run(config, output, policy, round_number, sim_seconds, elapsed):
     if config["train_seconds"] == config["episode_seconds"]:
         return {}
+    target = output / "validation" / f"round-{round_number:04d}"
+    keys = ("ATT", "inlet_ATT", "AWT", "AQL")
+    if (target / "metrics.json").exists():
+        # metrics.json is published last, after the ledger and manifest.
+        metrics = read_json(target / "metrics.json")
+        if (metrics["round"] != round_number or metrics["split"] != "validation"
+                or metrics["training_wall_seconds"] != elapsed):
+            raise ValueError(f"Validation belongs to another checkpoint: {target}")
+        return {"validation_" + key: metrics[key] for key in keys}
+    if target.exists():
+        target.rename(target.with_name(f".unfinished-{round_number}-{time.time_ns()}"))
     numpy_state = __import__("numpy").random.get_state()
     try:
         is_colight = config["method"] == "colight"
         context = nullcontext() if is_colight else policy.torch.random.fork_rng(devices=[0])
         with context:
             metrics = evaluate(
-                config, output / "validation" / f"round-{round_number:04d}",
+                config, target,
                 dataset=config["train_dataset"], seed=config["validation_seed"],
                 policy=policy, policy_name="colight" if is_colight else "llm",
                 start_time=config["train_seconds"],
@@ -182,28 +196,40 @@ def validation_run(config, output, policy, round_number, sim_seconds, elapsed):
             )
     finally:
         __import__("numpy").random.set_state(numpy_state)
-    return {"validation_" + key: metrics[key] for key in ("ATT", "AWT", "AQL")}
+    return {"validation_" + key: metrics[key] for key in keys}
 
 
-def train(config, output, scripted=False):
-    out = empty_dir(output)
-    write_json(out / "config.json", config)
-    write_json(out / "manifest.json", manifest(
-        config, "scripted plumbing check" if scripted else "work 2 training"
-    ))
+def train(config, output, scripted=False, resume=False):
+    out = Path(output).resolve() if resume else empty_dir(output)
+    with (out / ".train.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return _train(config, out, scripted, resume)
+
+
+def _train(config, out, scripted, resume):
+    started = time.perf_counter()
+    if resume and (out / "summary.json").exists():
+        raise ValueError("Training already completed")
+    saved = load_window(out, config, scripted) if resume else None
+    if not resume:
+        write_json(out / "config.json", config)
+        write_json(out / "manifest.json", manifest(
+            config, "scripted plumbing check" if scripted else "work 2 training"
+        ))
     random.seed(config["seed"])
     if config["method"] == "colight":
         if scripted:
             raise ValueError("The CoLight baseline requires CPU PyTorch")
         from .colight import train_colight
 
+        episode_suffix = f"-resume-{time.time_ns()}" if resume else ""
         return train_colight(
             config, out,
-            lambda ep: training_environment(config, out, config["seed"] + ep, f"episodes/{ep:04d}"),
-            lambda *args: validation_run(config, out, *args),
+            lambda ep: training_environment(config, out, config["seed"] + ep, f"episodes/{ep:04d}{episode_suffix}"),
+            lambda *args: validation_run(config, out, *args), saved,
         )
 
-    started = time.perf_counter()
+    prior_wall = saved["total_wall"] if saved else 0.0
     if scripted:
         policy, updater = ScriptedPolicy(config["seed"]), None
     else:
@@ -214,16 +240,22 @@ def train(config, output, scripted=False):
         torch.cuda.manual_seed_all(config["seed"])
         policy = LLMPolicy(config, trainable=True)
         updater = GRPOUpdater(policy, config)
-        write_json(out / "model.json", {
+        model_info = {
             "class": type(policy.model).__name__,
             "base_commit": getattr(policy.model.config, "_commit_hash", None),
             "trainable_parameters": sum(p.numel() for p in updater.parameters),
-        })
+        }
+        if saved:
+            if read_json(out / "model.json") != model_info:
+                raise ValueError("Different base model or trainable parameters")
+            updater.load_state_dict(saved.pop("updater"))
+        else:
+            write_json(out / "model.json", model_info)
 
     active_started = time.perf_counter()
     clusters, total_sim = None, 0
     use_cf = config["method"] == "counterfactual" and config["cf_weight"] > 0
-    if use_cf:
+    if use_cf and not saved:
         env = training_environment(config, out, config["seed"], "calibration")
         features = []
         for _ in range(config["calibration_steps"]):
@@ -243,8 +275,47 @@ def train(config, output, scripted=False):
     limit, deadline = config["max_responses"], config["max_wall_seconds"]
     stopped = "round_limit"
     validated = 0
+    recovery_sim = saved["recovery_sim"] if saved else 0
+
+    def finish_window(metrics, validate):
+        if validate:
+            metrics.update(validation_run(
+                config, out, policy, metrics["round"], metrics["sim_seconds"], metrics["wall_seconds"]
+            ))
+        append_json(out / "training.jsonl", metrics)
+        print(json.dumps(metrics), flush=True)
+
     with pool_context as pool:
-        for round_number in range(1, config["rounds"] + 1):
+        if saved:
+            episode = saved["metrics"]["episode"]
+            env = training_environment(config, out, config["seed"] + episode,
+                                       f"episodes/{episode:04d}-resume-{time.time_ns()}")
+            if use_cf:
+                clusters = StateClusters.restore(env.np, saved["clusters"])
+            collector = Collector(env, policy, config, clusters, pool)
+            collector.prefix = saved["prefix"]
+            if scripted:
+                policy.random.setstate(python_state(saved["script_rng"]))
+            policy.calls, policy.generated_tokens = saved["policy_counts"]
+            metrics = restore_window(out, env, saved)
+            if use_cf:
+                atomic_json(out / "clusters.json", clusters.parameters())
+            recovery_sim += env.sim_seconds
+            completed = metrics["round"]
+            elapsed = selected_elapsed = metrics["wall_seconds"]
+            previous_window = metrics["window_wall_seconds"]
+            attempts = metrics["total_training_responses"]
+            total_sim = metrics["sim_seconds"]
+            finish_window(metrics, saved["validate"])
+            if saved["validate"]:
+                validated = completed
+            if limit and attempts == limit:
+                stopped = "response_budget"
+            saved = None
+
+        for round_number in range(completed + 1, config["rounds"] + 1):
+            if limit and attempts == limit:
+                break
             window_started = time.perf_counter()
             if deadline and elapsed + previous_window >= deadline:
                 stopped = "wall_budget_before_next_window"
@@ -317,11 +388,20 @@ def train(config, output, scripted=False):
             last = round_number == config["rounds"] or (
                 limit and attempts + collector.response_cost > limit
             )
-            if selected and updater and (last or round_number % config["eval_every"] == 0):
-                metrics.update(validation_run(config, out, policy, round_number, total_sim, elapsed))
+            validate = bool(selected and updater and (last or round_number % config["eval_every"] == 0))
+            if selected:
+                save_window(
+                    out, config, env, collector.prefix, metrics, scripted=scripted,
+                    clusters=clusters.parameters() if clusters else None,
+                    script_rng=policy.random.getstate() if scripted else None,
+                    policy_counts=(policy.calls, policy.generated_tokens),
+                    updater=updater.state_dict() if updater else None,
+                    total_wall=prior_wall + time.perf_counter() - started,
+                    recovery_sim=recovery_sim, validate=validate,
+                )
+            finish_window(metrics, validate)
+            if validate:
                 validated = round_number
-            append_json(out / "training.jsonl", metrics)
-            print(json.dumps(metrics), flush=True)
             if not selected:
                 break
             if limit and attempts == limit:
@@ -341,8 +421,9 @@ def train(config, output, scripted=False):
         "training_responses": attempts, "scripted": scripted,
         "final_adapter": str(final) if final else None,
         "wall_seconds": elapsed, "selected_wall_seconds": selected_elapsed,
-        "total_wall_seconds": time.perf_counter() - started,
+        "total_wall_seconds": prior_wall + time.perf_counter() - started,
+        "resume_replay_sim_seconds": recovery_sim,
         "target_wall_seconds": deadline,
     }
-    write_json(out / "summary.json", summary)
+    atomic_json(out / "summary.json", summary)
     return summary

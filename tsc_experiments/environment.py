@@ -16,6 +16,7 @@ import shutil
 import sys
 import types
 
+from .upstream import literal_config, load_upstream, upstream_metrics
 from .common import (
     DIRECTIONS, DIRECTION_NAMES, PHASES, PHASE_APPROACHES, ROOT, SYSTEM,
     read_json, sha, write_json,
@@ -95,6 +96,26 @@ def inbound_direction(road):
     return "S" if dy > 0 else "N"
 
 
+def phase_movements(intersection):
+    """Map each signal phase to unique inlet lanes and their reachable receivers."""
+    phases = intersection["trafficLight"]["lightphases"]
+    if len(phases) < 5:
+        raise ValueError("Expected clearance phase 0 and four green phases")
+    result = {}
+    for phase in range(1, 5):
+        receivers = {}
+        for link_id in phases[phase]["availableRoadLinks"]:
+            link = intersection["roadLinks"][link_id]
+            if link["type"] == "turn_right":
+                continue
+            for lane in link["laneLinks"]:
+                inlet = f"{link['startRoad']}_{lane['startLaneIndex']}"
+                outlet = f"{link['endRoad']}_{lane['endLaneIndex']}"
+                receivers.setdefault(inlet, set()).add(outlet)
+        result[phase] = [(i, sorted(lanes)) for i, lanes in sorted(receivers.items())]
+    return result
+
+
 def cluster_features(observation):
     phases = observation["phase_observations"]
     return [
@@ -121,7 +142,6 @@ def enable_local_dependencies():
     ):
         if importlib.util.find_spec(module) is None:
             sys.path.append(str(ROOT / ".build" / folder))
-    sys.path.insert(0, str(ROOT / "scripts"))
 
 
 class TrafficEnvironment:
@@ -129,8 +149,6 @@ class TrafficEnvironment:
         enable_local_dependencies()
         import numpy as np
         import cityflow
-        from cpu_upstream_baselines import load_upstream, literal_config
-        from cityflow_diagnostic import phase_movements
 
         if interval <= clearance or clearance < 0 or horizon % interval:
             raise ValueError("Invalid interval/clearance/horizon")
@@ -345,7 +363,7 @@ class TrafficEnvironment:
             },
         }
 
-    def step(self, actions):
+    def step(self, actions, *, observer=None):
         if len(actions) != len(self.names) or any(a not in range(4) for a in actions):
             raise ValueError("Need one zero-based phase 0..3 per intersection")
         if self.remaining_steps == 0:
@@ -356,6 +374,8 @@ class TrafficEnvironment:
         for _ in range(self.interval):
             self.env.current_time = self.time
             self.env._inner_step(actions)
+            if observer is not None:
+                observer(self)
             for i, q in enumerate(self.queues()):
                 integral[i] += q
         self.sim_seconds += self.interval
@@ -457,8 +477,6 @@ class TrafficEnvironment:
         return observations
 
     def metrics(self, measurements):
-        from cpu_upstream_baselines import upstream_metrics
-
         result = upstream_metrics(
             self.metric_code,
             self.np,

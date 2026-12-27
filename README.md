@@ -1,22 +1,36 @@
-# TSC research workspace
+# TSC · 多路口时空反事实 GRPO
 
-## 工作二 · 多路口时空反事实 GRPO
+所有路口共享一个 Qwen3.5-0.8B + LoRA 策略。训练将真实轨迹优势与固定时域的反事实信用结合，正式配置用 MaxPressure 续跑分支。部署时由策略直接选择相位。
 
-工作二使用单个共享 Qwen3.5-0.8B + LoRA，结合真实轨迹优势与固定前瞻时域的反事实信用。统一入口为 `scripts/tsc_experiment.py`。方法、正式实验和开发机运行方式分别见[论文定稿](docs/METHOD.md)与[运行手册](docs/CREDIT_EXPERIMENTS.md)。
+[方法与实验协议](docs/METHOD.md) · [核心代码索引](docs/CODE_INDEX.md) · [运行、断点恢复与指标说明](docs/CREDIT_EXPERIMENTS.md)
+
+## 快速开始
+
+在项目根目录使用同一个 Python 环境安装依赖、编译 CityFlow 和运行实验。编译需要 CMake 和 C++ 编译器。GPU 环境先按驱动版本安装兼容的 PyTorch。
 
 ```bash
-git clone git@github.com:Axdye/tsc_work_1.git
-cd tsc_work_1
-python scripts/bootstrap.py --only CityFlow LLMTSCS CoLLMLight --build-deps
+python scripts/bootstrap.py --build-deps
+python -m pip install -r requirements-experiments.txt
+python scripts/build_cityflow.py
 python scripts/tsc_experiment.py --help
 ```
 
-上游源码和交通数据存放于 `vendor/`，论文原文放在 `papers/`。归档来源及校验记录见 `sources.lock.json` 和 `papers/sources.json`。离线安装、模型路径与 GPU 作业调度见运行手册。
+用 MaxPressure 跑一次 360 秒短评测并独立复算指标，无需模型权重。
 
-## 调研与复现资料
+```bash
+python scripts/tsc_experiment.py evaluate --policy maxpressure \
+  --dataset jinan2 --seed 0 --config configs/credit_smoke.json \
+  --output outputs/jinan2-smoke
+python scripts/tsc_experiment.py audit --run outputs/jinan2-smoke
+```
 
-- [主流 LLM 方法横向对比](docs/FOUR_LLM_METHODS.md)
-- [论文与代码阅读笔记](docs/RL_READING.md)和[扩展调研](docs/RESEARCH_EXPANSION.md)
-- [已有规则基线的实测协议](docs/CPU_SETUP_AUDIT.md)
-- [快慢协同、区域规划与交通工具的研究方向](docs/CREDIT_RESEARCH_STORY.md)
-- [上游方法的原生入口与复现记录](docs/REPRODUCTION.md)
+## 正式实验
+
+```bash
+export TSC_MODEL=/data/models/Qwen3.5-0.8B
+python scripts/tsc_experiment.py suite --model "$TSC_MODEL" --output outputs/work2-main
+```
+
+上面的命令仅生成计划和配置。准备好权重和算力后，追加 `--execute --gpus 0` 可在单卡上执行。全部作业完成后运行 `python scripts/tsc_experiment.py report --root outputs/work2-main --output outputs/work2-report`。
+
+当前实验只使用 [三份配置](configs/) 和 [统一入口](scripts/tsc_experiment.py)。`docs/` 内的早期调研、草稿和 `figures/` 内的历史示意图保留作论文资料，旧命令和参数不适用于当前实现。

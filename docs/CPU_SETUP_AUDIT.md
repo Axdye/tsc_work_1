@@ -1,6 +1,6 @@
 # CPU baseline 与论文 setup 对齐（2026-11-15）
 
-> 历史记录。当前工作二代码与复现入口见 [运行手册](CREDIT_EXPERIMENTS.md)。
+> 历史记录。下文独立脚本和复现命令已退役。现用规则控制器与指标适配见 [upstream.py](../tsc_experiments/upstream.py)，评测与复算命令见 [运行手册](CREDIT_EXPERIMENTS.md)。
 
 ## 仓库原来是什么设置
 

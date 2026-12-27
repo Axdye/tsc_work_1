@@ -1,24 +1,5 @@
-# Paired-CF-GRPO overview figure
+# Paired-CF-GRPO 历史示意图
 
-- **overview.drawio** — editable diagram source; open in draw.io / diagrams.net.
-- **overview.pdf** — vector manuscript export, embedded TrueType font.
-- **overview.svg** — vector export with editable text.
-- **overview.png** — 4000 × 1920 high-resolution preview.
-- **caption.md** — English/Chinese captions and scientific scope.
-- **defect-log.md** — four render checks, reviewed automated warnings, self-score 43/50.
-- **edit-preview.html** — optional diagrams.net editing bridge; needs external diagrams.net access. Offline users should open overview.drawio in a local draw.io desktop installation.
+图中采用早期方案的冻结策略续跑和 H=3。当前正式实验采用 MaxPressure 续跑和 H=4，方法说明见 [工作二实验协议](../../docs/METHOD.md)。
 
-The figure focuses on paired first-step counterfactuals and current-policy multi-step continuation. It shows actual policy visitation separately from training-only branches. No critic, judge, span credit or future fast/slow architecture is implied.
-
-## Regenerate exports
-
-The draw.io XML is the authority for export geometry/text:
-
-```bash
-python figures/paired_cf_grpo/build_figure.py           # regenerate XML from the current generator
-python figures/paired_cf_grpo/build_figure.py --render  # export existing XML to SVG/PDF/PNG
-```
-
-If editing the XML directly, run only the second command to preserve edits. The limited renderer supports the current rounded rectangles, ellipses, rich sub/sup labels, and explicit polyline geometry. Other draw.io shapes should be exported through draw.io itself.
-
-Matplotlib is the only extra rendering dependency. Arial is used for the shown exports; if unavailable on another OS, install an appropriate font or adjust the font setting before reproducing exact text metrics.
+[可编辑源图](overview.drawio) 可用 draw.io 打开。另保留 [PDF](overview.pdf)、[SVG](overview.svg)、[PNG](overview.png) 和 [原始图注](caption.md) 供论文材料追溯。旧生成器与渲染检查文件已归档。

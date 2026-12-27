@@ -86,6 +86,51 @@ class ReportingTests(unittest.TestCase):
             self.assertTrue((out / "toy-metrics.pdf").exists())
             self.assertTrue((out / "training-signal.pdf").exists())
 
+    def test_baselines_pair_to_each_training_seed_and_both_att_metrics(self):
+        from tsc_experiments.visualization import report
+
+        with tempfile.TemporaryDirectory() as path:
+            root, out = Path(path) / "runs", Path(path) / "report"
+            root.mkdir()
+            jobs = []
+            for method, train_seeds, values in [
+                ("trajectory", [0, 1], [100, 200]),
+                ("full", [0, 1], [95, 195]),
+                ("maxpressure", [None], [80, 160]),
+                ("llm-base", [None], [110, 210]),
+            ]:
+                parent = root / method
+                parent.mkdir()
+                for train in train_seeds:
+                    for seed, value in enumerate(values):
+                        att = value + 10 * (train or 0)
+                        folder = self.fixture(parent, train, seed, att)
+                        file = folder / "metrics.json"
+                        row = read_json(file)
+                        row.update(method=method, inlet_ATT=att/2)
+                        write_json(file, row)
+                        jobs.append(dict(kind="evaluate", dataset="toy", method_label=method,
+                                         train_seed=train, seed=seed))
+            write_json(root / "plan.json", {"jobs": jobs})
+            report(root, out)
+            rows = {r["method"]:r for r in read_json(out / "summary.json")}
+            self.assertEqual(rows["maxpressure"]["ATT_delta_vs_trajectory"], -35)
+            self.assertEqual(rows["maxpressure"]["inlet_ATT_delta_vs_trajectory"], -17.5)
+            self.assertEqual(rows["maxpressure"]["paired_seeds_vs_trajectory"], 2)
+            self.assertEqual(rows["maxpressure"]["paired_environment_seeds_vs_trajectory"], 2)
+            self.assertEqual(rows["maxpressure"]["paired_runs_vs_trajectory"], 4)
+            self.assertEqual(rows["full"]["ATT_delta_vs_trajectory"], -5)
+            self.assertEqual(rows["llm-base"]["ATT_delta_vs_trajectory"], 5)
+            self.assertEqual(rows["llm-base"]["ATT_delta_vs_full"], 10)
+            # Remove a whole method, then test mismatched environments without a plan.
+            (root / "llm-base").rename(Path(path) / "held")
+            with self.assertRaisesRegex(ValueError, "evaluation plan"):
+                report(root, out)
+            (root / "plan.json").rename(Path(path) / "plan.json")
+            (root / "full" / "s0-e0").rename(Path(path) / "missing")
+            with self.assertRaisesRegex(ValueError, "Incomplete training/environment"):
+                report(root, out)
+
     def test_mixed_timing_is_rejected(self):
         from tsc_experiments.visualization import report
 

@@ -57,6 +57,22 @@ CoLight 基线使用与 LLM 相同的结构化相位、车道和方向对齐邻�
 
 默认多进程分支在各自 CityFlow 引擎中用原生内存快照复用实际联合分支。上游原生 Archive 含有引擎对象引用，工作进程用真实联合动作同步至采集快照，再在本引擎内恢复分支。工作进程缓存已经同步的前缀，日志分别报告标准分支仿真量与同步、复跑开销。每个切片的实际首步奖励会被交叉校验。使用 `branch_workers=1` 时直接在采集引擎内评分，省去跨进程同步。
 
+## 中断与恢复
+
+每个成功且未超预算的完整窗口都会在验证前写入滚动断点。学习作业使用 `checkpoints/latest.pt`，脚本策略使用 `checkpoints/latest.json`。临时文件写完后原子替换，只保留最近一次。最终评测仍读取 `summary.json` 指向的最终权重。
+
+在原输出目录续跑单个作业时，默认读取其中的 `config.json`。脚本策略续跑需要同时传入 `--scripted`。
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python scripts/tsc_experiment.py train --resume --output outputs/work2-pilot
+python scripts/tsc_experiment.py suite --resume --execute --output outputs/work2-main --gpus 0 1 2 3 4 5 6 7
+```
+
+* 保持训练配置、模型、CityFlow 构建与数据一致。恢复会检查配置、引擎与数据摘要，在新引擎中重放当前 episode 已部署的动作，并比对完整策略观测。没有持久化跨进程失效的原生仿真指针。
+* 断点包含训练权重、优化器、随机数状态、预算及日志位置。GRPO 还保存样本打乱状态和适用的冻结簇，CoLight 保存在线网络、目标网络与经验回放。未提交的窗口从头重做，恢复时截去两份 JSONL 中未提交的尾部。验证中断会先补跑该次验证，已完成的验证直接复用。
+* 单独训练至少需要一次成功提交，已完成作业拒绝重复恢复。套件恢复读取原 `plan.json`，跳过已完成作业，重试失败及受阻作业。尚无断点的未完成作业会将原目录移到套件下的 `.interrupted/` 后从头运行。运行中的任务不会被接管。
+* 训练预算按已提交窗口继续累计，保存断点、验证、停机和恢复时的主进程前缀重放不计入训练时限。`resume_replay_sim_seconds` 单独记录恢复重放量。`total_wall_seconds` 跨进程累计到上次断点的耗时与本次运行时间，未提交部分的耗时无法追溯。恢复训练如需做精确成本比较，另行标注中断情况。
+
 ## 汇总与可选诊断
 
 ```bash
@@ -68,6 +84,26 @@ python scripts/tsc_experiment.py diagnose --config configs/credit_main.json \
 ```
 
 汇总包含逐场景 ATT、AWT、AQL、剩余车辆、配对 ATT 与相对 AQL 差值、训练成本和验证 ATT 曲线。可选诊断从验证时段抽取 12 个可评分的非空状态，比较 MaxPressure 与冻结 LLM 贪心续跑的信用符号和相位选择。`audit` 可复算闭环指标，`animate` 可按路网方向生成多策略的拥堵 GIF。详细参数由 `python scripts/tsc_experiment.py --help` 提供。
+
+### 车辆记录与配对检查
+
+```bash
+python scripts/tsc_experiment.py audit --run outputs/work2-main/evaluation/full-s0-hangzhou1-e0
+```
+
+验证先用 MaxPressure 推进至训练截止时刻，按当时各路口进口车道上的实际车辆 ID 重建记录。持续到验证段的车辆从切分时刻重新计时。验证只统计后续时段。
+
+| 字段 | 含义 |
+|---|---|
+| `ATT` | 保留上游公开口径，按路口和车辆读取单条到离记录。重复进出可能把中间离开的时段也计入 |
+| `inlet_ATT` | 独立按秒统计每辆车在所有受控进口车道上的累计时长，再对进入过进口的车辆取均值。剔除 shadow，按评测终点截尾，终点新进入者时长为 0。该值不代表完整起终点行程 |
+| `ATT_minus_inlet` | 上游 ATT 减去独立统计的进口时长均值，单位为秒 |
+| `inlet_vehicles`、`observed_vehicles` | 进入受控进口的车辆数、评测时段引擎出现过的车辆数（含等待入网车辆） |
+| `completed_vehicles`、`remaining_vehicles_including_waiting` | 评测中出现且在终点已离开引擎的车辆数、终点仍在引擎内的车辆数 |
+
+`inlet_visits.json` 逐次记录路口、车辆、进入时间和离开时间，离开时间为空表示终点仍在场。`audit` 从这些片段独立复算并核对逐秒计数，同时复算上游指标。两种定义间的车辆时长差异数见 `vehicles_with_different_durations`。缺少新明细的历史作业仅支持旧指标复算。
+
+正式汇总请把含 `plan.json` 的套件目录传给 `--root`。程序检查计划内全部评测组合，拒绝重复、缺失、额外作业及同场景种子、时段或统计口径不一致的结果。没有计划时，只能核实已有方法之间的种子覆盖。规则策略和未微调基座按场景与环境种子复用到各参考训练种子，训练方法额外匹配训练种子。差值方向为当前方法减去参考方法，先平均环境种子，再平均训练种子。`summary.csv` 分别给出相对 trajectory 和 full 的两种时长差值、配对训练种子数、环境种子数和配对总数。
 
 ## 实现口径
 

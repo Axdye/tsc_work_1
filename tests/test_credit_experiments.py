@@ -3,6 +3,7 @@
 from collections import Counter
 import importlib.util
 import math
+from unittest.mock import patch
 from pathlib import Path
 import sys
 import tempfile
@@ -156,6 +157,83 @@ class CreditTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "CPU PyTorch not installed")
 class OptionalTorchTests(unittest.TestCase):
+    def test_resume_after_failed_validation(self):
+        import numpy as np
+        import torch
+        from types import SimpleNamespace
+        from tsc_experiments import runner
+        from tsc_experiments.common import read_json
+        from tsc_experiments.visualization import jsonlines
+
+        class TinyPolicy:
+            def __init__(self, config, trainable):
+                self.model = torch.nn.Linear(2, 2)
+                self.model.config = SimpleNamespace(_commit_hash="toy")
+                self.torch, self.device = torch, "cpu"
+                self.calls = self.generated_tokens = 0
+
+            def sample(self, prompts):
+                self.calls += len(prompts)
+                self.generated_tokens += len(prompts)
+                return [Response(p, [0], [a], "", a) for p in prompts
+                        for a in [int(torch.randint(2, ()).item())]]
+
+            def token_logps(self, row, reference=False):
+                if reference:
+                    return torch.tensor([-0.7])
+                return self.model(torch.ones(2)).log_softmax(0)[row.completion_ids]
+
+            def save(self, path):
+                path.mkdir(parents=True)
+                torch.save(self.model.state_dict(), path / "toy.pt")
+
+        def make_env(*args):
+            env = FakeEnv()
+            env.horizon = 90
+            env.np = np
+            env.provenance = {k: "fixture" for k in (
+                "engine_sha256", "roadnet_sha256", "flow_sha256", "engine_seed", "upstream_env_sha256"
+            )}
+            return env
+
+        def crash(config, out, policy, number, *args):
+            if number == 1:
+                self.assertTrue((out / "checkpoints/latest.pt").exists())
+                raise InterruptedError()
+            return {}
+
+        with tempfile.TemporaryDirectory() as path, patch.object(runner, "training_environment", make_env), \
+                patch.object(runner, "LLMPolicy", TinyPolicy), patch.object(torch.cuda, "synchronize"), \
+                patch.object(torch.cuda, "get_rng_state", torch.get_rng_state), \
+                patch.object(torch.cuda, "set_rng_state", torch.set_rng_state):
+            for method in ("counterfactual", "joint", "colight"):
+                with self.subTest(method=method):
+                    c = configuration(ROOT / "configs/credit_smoke.json")
+                    c.update(method=method, cluster_count=2, max_responses=0, learning_rate=0.001)
+                    if method == "colight":
+                        c.update(collect_steps=8)
+                    base = Path(path) / (method + "-base")
+                    retry = Path(path) / (method + "-retry")
+                    with patch.object(runner, "validation_run", return_value={"validation_ATT": 1}):
+                        runner.train(c, base)
+                    with patch.object(runner, "validation_run", side_effect=crash):
+                        with self.assertRaises(InterruptedError):
+                            runner.train(c, retry)
+                    with patch.object(runner, "validation_run", return_value={"validation_ATT": 1}) as val:
+                        runner.train(c, retry, resume=True)
+                        self.assertEqual([x.args[3] for x in val.call_args_list], [1, 2])
+                    logs = jsonlines(retry / "training.jsonl")
+                    self.assertEqual([r["round"] for r in logs], [1, 2])
+                    self.assertGreater(logs[-1]["optimizer_steps"], 0)
+                    if method != "colight":
+                        self.assertEqual((base/"rollouts.jsonl").read_bytes(), (retry/"rollouts.jsonl").read_bytes())
+                    def load_final(folder):
+                        model = Path(read_json(folder/"summary.json")["final_adapter"])
+                        return torch.load(model/"toy.pt" if model.is_dir() else model, weights_only=True)
+                    expected, actual = load_final(base), load_final(retry)
+                    for name, value in expected.items():
+                        self.assertTrue(torch.equal(value, actual[name]), name)
+
     def test_advantage_direction_and_shared_colight_actions(self):
         import torch
         from tsc_experiments.colight import CoLight, LOCAL_FEATURES, NEIGHBOR_FEATURES, state

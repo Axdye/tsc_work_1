@@ -36,6 +36,13 @@ def write_json(path, value):
     )
 
 
+def atomic_json(path, value):
+    path = Path(path)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    write_json(tmp, value)
+    tmp.replace(path)
+
+
 def append_json(path, row):
     with Path(path).open("a", encoding="utf-8") as f:
         f.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")

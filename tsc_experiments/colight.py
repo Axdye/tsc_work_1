@@ -10,7 +10,8 @@ import torch
 from torch import nn
 
 from .branches import step_reward
-from .common import DIRECTIONS, PHASES, PHASE_APPROACHES, append_json, write_json
+from .common import DIRECTIONS, PHASES, PHASE_APPROACHES, append_json, atomic_json
+from .checkpoints import save_window, restore_window
 
 
 LOCAL_FEATURES = len(PHASES) + 4 + 10 * sum(map(len, PHASE_APPROACHES))
@@ -81,7 +82,8 @@ class CoLight(nn.Module):
         return policy.eval()
 
 
-def train_colight(config, out, make_env, validate):
+def train_colight(config, out, make_env, validate, saved=None):
+    run_start = time.perf_counter()
     torch.manual_seed(config["seed"])
     rng = random.Random(config["seed"])
     policy, target = CoLight(), CoLight()
@@ -92,14 +94,42 @@ def train_colight(config, out, make_env, validate):
     total_steps = config["rounds"] * steps_per_round
     env, episode = None, -1
     elapsed, sim_seconds, updates = 0.0, 0, 0
-    for round_number in range(1, config["rounds"] + 1):
+    completed, prefix, recovery_sim = 0, [], 0
+    prior_wall = 0.0
+
+    def finish_window(metrics):
+        number = metrics["round"]
+        if number % config["eval_every"] == 0 or number == config["rounds"]:
+            metrics.update(validate(policy, number, metrics["sim_seconds"], metrics["wall_seconds"]))
+        append_json(out / "training.jsonl", metrics)
+
+    if saved:
+        policy.load_state_dict(saved["policy"])
+        target.load_state_dict(saved["target"])
+        optimizer.load_state_dict(saved["optimizer"])
+        rng.setstate(saved["exploration_rng"])
+        replay.extend(saved["replay"])
+        episode, prefix = saved["metrics"]["episode"], saved["prefix"]
+        env = make_env(episode)
+        metrics = restore_window(out, env, saved)
+        recovery_sim = saved["recovery_sim"] + env.sim_seconds
+        prior_wall = saved["total_wall"]
+        completed, updates = metrics["round"], metrics["optimizer_steps"]
+        elapsed, sim_seconds = metrics["wall_seconds"], metrics["sim_seconds"]
+        observation = state(env)
+        finish_window(metrics)
+        saved = None
+
+    for round_number in range(completed + 1, config["rounds"] + 1):
         started = time.perf_counter()
         for step_number in range(steps_per_round):
             if env is None or not env.remaining_steps:
                 episode += 1
                 env = make_env(episode)
+                prefix = []
                 for _ in range(config["warmup_steps"]):
-                    env.step(env.rule_actions())
+                    prefix.append(env.rule_actions())
+                    env.step(prefix[-1])
                     sim_seconds += env.interval
                 observation = state(env)
             progress = ((round_number - 1) * steps_per_round + step_number) / total_steps
@@ -107,6 +137,7 @@ def train_colight(config, out, make_env, validate):
             with torch.no_grad():
                 greedy = policy(*observation).argmax(1).tolist()
             actions = [rng.randrange(4) if rng.random() < epsilon else a for a in greedy]
+            prefix.append(actions)
             reward = step_reward(env.step(actions)) / len(env.names)
             sim_seconds += env.interval
             next_observation = state(env)
@@ -135,16 +166,24 @@ def train_colight(config, out, make_env, validate):
         elapsed += time.perf_counter() - started
         metrics = {
             "round": round_number, "wall_seconds": elapsed,
+            "episode": episode, "episode_time": env.time,
             "sim_seconds": sim_seconds, "optimizer_steps": updates,
             "training_llm_calls": 0, "training_generated_tokens": 0,
         }
-        if round_number % config["eval_every"] == 0 or round_number == config["rounds"]:
-            metrics.update(validate(policy, round_number, sim_seconds, elapsed))
-        append_json(out / "training.jsonl", metrics)
+        save_window(
+            out, config, env, prefix, metrics, policy=policy.state_dict(),
+            target=target.state_dict(), optimizer=optimizer.state_dict(),
+            replay=list(replay), exploration_rng=rng.getstate(), recovery_sim=recovery_sim,
+            total_wall=prior_wall + time.perf_counter() - run_start,
+        )
+        finish_window(metrics)
     checkpoint = Path(out) / "checkpoints" / "final" / "colight.pt"
-    checkpoint.parent.mkdir(parents=True)
+    checkpoint.parent.mkdir(parents=True, exist_ok=True)
     torch.save(policy.state_dict(), checkpoint)
     summary = {"stop_reason": "round_limit", "final_adapter": str(checkpoint),
+               "rounds": config["rounds"], "optimizer_steps": updates,
+               "total_wall_seconds": prior_wall + time.perf_counter() - run_start,
+               "resume_replay_sim_seconds": recovery_sim,
                "sim_seconds": sim_seconds, "wall_seconds": elapsed}
-    write_json(out / "summary.json", summary)
+    atomic_json(out / "summary.json", summary)
     return summary

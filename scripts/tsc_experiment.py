@@ -16,10 +16,11 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("train", "evaluate"):
         s = sub.add_parser(name)
-        s.add_argument("--config", default=str(ROOT / "configs/credit_smoke.json"))
+        s.add_argument("--config", default=None if name == "train" else str(ROOT / "configs/credit_smoke.json"))
         s.add_argument("--set", action="append", default=[], metavar="KEY=JSON")
         s.add_argument("--output", required=True)
         if name == "train":
+            s.add_argument("--resume", action="store_true", help="Resume latest window in --output")
             s.add_argument("--match-wall-to", help="Summary.json for the full run with the same seed")
             s.add_argument(
                 "--scripted",
@@ -41,6 +42,7 @@ def main():
     s.add_argument("--spec", default=str(ROOT / "configs/credit_suite.json"))
     s.add_argument("--output", required=True)
     s.add_argument("--model")
+    s.add_argument("--resume", action="store_true", help="Retry interrupted suite jobs with --execute")
     s.add_argument("--gpus", nargs="*", default=[])
     s.add_argument(
         "--execute",
@@ -70,7 +72,8 @@ def main():
     if args.command == "train":
         from tsc_experiments.runner import train
 
-        config = configuration(args.config, args.set)
+        default_config = Path(args.output) / "config.json" if args.resume else ROOT / "configs/credit_smoke.json"
+        config = configuration(args.config or default_config, args.set)
         if args.match_wall_to:
             if config["method"] != "trajectory" or args.scripted:
                 parser.error("--match-wall-to is for learned Trajectory-GRPO")
@@ -83,7 +86,7 @@ def main():
             config.update(max_wall_seconds=summary["wall_seconds"], max_responses=0,
                           rounds=2**31, wall_reference=str(reference.resolve()))
             validate_config(config)
-        result = train(config, args.output, args.scripted)
+        result = train(config, args.output, args.scripted, args.resume)
     elif args.command == "evaluate":
         from tsc_experiments.runner import evaluate
 
@@ -104,9 +107,14 @@ def main():
     elif args.command == "suite":
         from tsc_experiments.suite import make_plan, execute
 
-        plan = make_plan(args.spec, args.output, args.model)
+        if args.resume and not args.execute:
+            parser.error("suite --resume requires --execute")
+        if args.resume:
+            plan = read_json(Path(args.output) / "plan.json")
+        else:
+            plan = make_plan(args.spec, args.output, args.model)
         result = (
-            execute(plan, args.output, args.gpus)
+            execute(plan, args.output, args.gpus, args.resume)
             if args.execute
             else {
                 "plan": str(Path(args.output).resolve() / "plan.json"),

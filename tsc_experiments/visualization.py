@@ -10,6 +10,7 @@ from pathlib import Path
 import statistics
 
 from .common import read_json, write_json
+from .inlet import audit_visits
 
 
 def jsonlines(path):
@@ -38,10 +39,18 @@ def audit_evaluation(folder):
         "AWT": statistics.mean(r["AWT_sample"] for r in rows),
         "AQL": statistics.mean(r["AQL_sample"] for r in rows),
     }
+    differences = None
+    ledger = folder / "inlet_visits.json"
+    if "inlet_ATT" in metrics or ledger.exists():
+        extra, differences = audit_visits(
+            read_json(ledger), metrics["start_time"], horizon, totals
+        )
+        actual.update(extra)
     errors = {key: actual[key] - metrics[key] for key in actual}
-    if any(abs(e) > 1e-8 for e in errors.values()):
+    if any(not math.isfinite(e) or abs(e) > 1e-8 for e in errors.values()):
         raise AssertionError(f"Metric audit failed: {errors}")
-    return {"passed": True, "independent_metrics": actual, "errors": errors}
+    return {"passed": True, "independent_metrics": actual, "errors": errors,
+            "vehicles_with_different_durations": differences}
 
 
 def plotting():
@@ -62,11 +71,78 @@ def plotting():
     return plt
 
 
+def check_coverage(root, results):
+    identities = set()
+    environments, training = defaultdict(set), defaultdict(set)
+    by_method = defaultdict(lambda: defaultdict(set))
+    for row in results:
+        ds, method = row["dataset"], row["method"]
+        train, seed = row.get("train_seed"), row["seed"]
+        identity = ds, method, train, seed
+        if identity in identities:
+            raise ValueError(f"Duplicate run for {identity}; select one checkpoint")
+        identities.add(identity)
+        by_method[ds, method][train].add(seed)
+        environments[ds].add(seed)
+        if train is not None:
+            training[ds].add(train)
+    plan = root / "plan.json"
+    if plan.is_file():
+        jobs = [j for j in read_json(plan)["jobs"] if j["kind"] == "evaluate"]
+        expected = {(j["dataset"], j["method_label"], j.get("train_seed"), j["seed"]) for j in jobs}
+        if len(expected) != len(jobs) or identities != expected:
+            raise ValueError(
+                f"Incomplete or inconsistent evaluation plan: expected {len(jobs)}, "
+                f"found {len(identities)}, missing {sorted(map(str, expected-identities))}, "
+                f"unexpected {sorted(map(str, identities-expected))}"
+            )
+    for (ds, method), units in by_method.items():
+        if ((set(units) != {None} and set(units) != training[ds])
+                or any(seeds != environments[ds] for seeds in units.values())):
+            raise ValueError(f"Incomplete training/environment seed pairs for {ds}/{method}")
+
+
+def paired_metrics(group, references, label):
+    # Each untrained baseline run is reused across reference training seeds.
+    # Take the mean within a trained policy, then aggregate independent policies.
+    by_key = {(r.get("train_seed"), r["seed"]): r for r in group}
+    baseline = group[0].get("train_seed") is None
+    pairs = defaultdict(list)
+    for ref in references:
+        train = ref.get("train_seed")
+        if train is None:
+            continue
+        row = by_key[None if baseline else train, ref["seed"]]
+        pairs[train].append((row, ref))
+    result = {
+        f"paired_seeds_vs_{label}": len(pairs),
+        f"paired_runs_vs_{label}": sum(map(len, pairs.values())),
+        f"paired_environment_seeds_vs_{label}": len({r["seed"] for rows in pairs.values() for r, _ in rows}),
+    }
+    for metric in ("ATT", "inlet_ATT"):
+        values = [statistics.mean(a[metric] - b[metric] for a, b in rows)
+                  for rows in pairs.values() if all(metric in a and metric in b for a, b in rows)]
+        result[f"{metric}_delta_vs_{label}"] = (
+            statistics.mean(values) if values and len(values) == len(pairs) else None
+        )
+        result[f"{metric}_delta_sd_vs_{label}"] = (
+            statistics.stdev(values) if len(values) > 1 and len(values) == len(pairs) else None
+        )
+    result[f"AQL_pct_vs_{label}"] = (
+        statistics.mean(statistics.mean(100 * (a["AQL"] / b["AQL"] - 1) for a, b in rows)
+                        for rows in pairs.values())
+        if pairs and all(b["AQL"] for rows in pairs.values() for _, b in rows) else None
+    )
+    return result
+
+
 def report(root, output):
     root, output = Path(root), Path(output)
     output.mkdir(parents=True, exist_ok=True)
     results = []
     for path in sorted(root.rglob("metrics.json")):
+        if ".interrupted" in path.relative_to(root).parts:
+            continue
         row = read_json(path)
         if (
             not all(k in row for k in ("ATT", "AWT", "AQL"))
@@ -77,9 +153,13 @@ def report(root, output):
             continue  # Infrastructure demo is never included in scientific summary tables.
         manifest_path = path.parent / "manifest.json"
         if not manifest_path.exists():
-            continue
+            raise ValueError(f"Missing evaluation manifest: {path}")
         provenance = read_json(manifest_path)
+        if (provenance.get("numpy_seed", row["seed"]) != row["seed"]
+                or provenance.get("dataset", row["dataset"]) != row["dataset"]):
+            raise ValueError(f"Evaluation metadata mismatch: {path}")
         row.update(
+            engine_seed=provenance.get("engine_seed"),
             protocol=provenance.get("protocol"),
             interval=provenance.get("interval"),
             clearance=provenance.get("clearance_within_interval"),
@@ -95,6 +175,7 @@ def report(root, output):
         raise ValueError(
             "No evaluation results found (scripted and validation runs are excluded)"
         )
+    check_coverage(root, results)
     grouped = defaultdict(list)
     for row in results:
         grouped[(row["dataset"], row["method"])].append(row)
@@ -109,6 +190,15 @@ def report(root, output):
             "horizon",
             "laneChange",
         )
+        data = [r for r in results if r["dataset"] == dataset]
+        if any(r.get("start_time", 0) != 0 or r.get("end_time", r["horizon"]) != r["horizon"]
+               for r in data):
+            raise ValueError(f"Partial test episode for {dataset}")
+        for seed in {r["seed"] for r in data}:
+            if len({r["engine_seed"] for r in data if r["seed"] == seed}) > 1:
+                raise ValueError(f"Different engine seeds for {dataset}/{seed}")
+        if len({"inlet_ATT" in r for r in data}) > 1:
+            raise ValueError(f"Mixed inlet diagnostic coverage for {dataset}")
         protocols = {
             tuple(r.get(k) for k in keys) for r in results if r["dataset"] == dataset
         }
@@ -116,22 +206,11 @@ def report(root, output):
             raise ValueError(
                 f"Mixed or missing traffic protocol for {dataset}; report separately"
             )
-    paired = {
-        (r["dataset"], r["method"], r["train_seed"], r["seed"]): r
-        for r in results if r.get("train_seed") is not None
-    }
     summaries = []
     for (dataset, method), group in sorted(grouped.items()):
         # Aggregate environment seeds within each independently trained policy first.
         units = defaultdict(list)
-        seen = set()
         for r in group:
-            identity = (r.get("train_seed"), r["seed"])
-            if identity in seen:
-                raise ValueError(
-                    f"Duplicate run for {dataset}/{method}/{identity}; select one checkpoint"
-                )
-            seen.add(identity)
             unit = r.get("train_seed") if r.get("train_seed") is not None else r["seed"]
             units[unit].append(r)
         summary = {
@@ -144,7 +223,8 @@ def report(root, output):
             else "environment_seed",
         }
         for metric in (
-            "ATT",
+            "ATT", "inlet_ATT", "ATT_minus_inlet", "inlet_vehicles",
+            "observed_vehicles", "completed_vehicles",
             "AWT",
             "AQL",
             "remaining_vehicles_including_waiting",
@@ -162,22 +242,7 @@ def report(root, output):
                 statistics.stdev(values) if len(values) > 1 else None
             )
         for reference in ("trajectory", "full"):
-            deltas, aql_changes = defaultdict(list), defaultdict(list)
-            for row in group:
-                seed = row.get("train_seed")
-                match = paired.get((dataset, reference, seed, row["seed"]))
-                if match is not None:
-                    deltas[seed].append(row["ATT"] - match["ATT"])
-                    if match["AQL"]:
-                        aql_changes[seed].append(100 * (row["AQL"] / match["AQL"] - 1))
-            values = [statistics.mean(v) for v in deltas.values()]
-            summary[f"ATT_delta_vs_{reference}"] = statistics.mean(values) if values else None
-            summary[f"ATT_delta_sd_vs_{reference}"] = statistics.stdev(values) if len(values) > 1 else None
-            summary[f"paired_seeds_vs_{reference}"] = len(values)
-            summary[f"AQL_pct_vs_{reference}"] = (
-                statistics.mean(statistics.mean(v) for v in aql_changes.values())
-                if aql_changes else None
-            )
+            summary.update(paired_metrics(group, grouped.get((dataset, reference), []), reference))
         summaries.append(summary)
     write_json(output / "summary.json", summaries)
     for name, rows in (("runs.csv", results), ("summary.csv", summaries)):
@@ -238,6 +303,8 @@ def report(root, output):
         plt.close(fig)
     logs = []
     for p in sorted(root.rglob("training.jsonl")):
+        if ".interrupted" in p.relative_to(root).parts:
+            continue
         manifest_path = p.parent / "manifest.json"
         if manifest_path.exists() and read_json(manifest_path).get("kind") == "scripted plumbing check":
             continue
@@ -290,6 +357,7 @@ def report(root, output):
                     if r.get("selected_within_budget", True) and "optimizer_steps" in r), 0),
                 "training_wall_seconds": rows[-1]["wall_seconds"],
                 "selected_wall_seconds": summary.get("selected_wall_seconds"),
+                "resume_replay_sim_seconds": summary.get("resume_replay_sim_seconds", 0),
                 "total_wall_seconds": summary.get("total_wall_seconds"),
                 "target_wall_seconds": summary.get("target_wall_seconds"),
                 **{key: sum(r.get(key, 0) for r in rows) for key in (
@@ -305,16 +373,20 @@ def report(root, output):
         "Error bars are sample SD, not confidence intervals.",
         "Trained models: average evaluation seeds within each training seed first.",
         "",
-        "| Dataset | Method | Units | ATT | AWT | AQL | Remaining | Delta ATT vs Trajectory |",
-        "|---|---|---:|---:|---:|---:|---:|---:|",
+        "Inlet ATT sums individual controlled-inlet visits. Both durations are in seconds.",
+        "",
+        "| Dataset | Method | Units | ATT | Inlet ATT | AWT | AQL | Entered | Completed | Remaining | Delta ATT vs Trajectory | Delta inlet ATT vs Trajectory |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for r in summaries:
         cells = []
-        for m in ("ATT", "AWT", "AQL", "remaining_vehicles_including_waiting"):
+        for m in ("ATT", "inlet_ATT", "AWT", "AQL", "inlet_vehicles",
+                  "completed_vehicles", "remaining_vehicles_including_waiting"):
             mean, sd = r[m + "_mean"], r[m + "_sd"]
             cells.append("—" if mean is None else f"{mean:.2f}" + (f" ± {sd:.2f}" if sd is not None else ""))
-        delta = r["ATT_delta_vs_trajectory"]
-        cells.append("—" if delta is None else f"{delta:+.2f}")
+        for m in ("ATT", "inlet_ATT"):
+            delta = r[f"{m}_delta_vs_trajectory"]
+            cells.append("—" if delta is None else f"{delta:+.2f}")
         markdown.append(
             f"| {r['dataset']} | {r['method']} | {r['independent_units']} | "
             + " | ".join(cells)

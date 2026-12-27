@@ -15,10 +15,10 @@ The three displayed rows represent candidates 1, 2, and G; the default is G=4 an
 ## Exports and editability
 
 - `overview.drawio`: authoritative, fully editable module/edge/text source.
-- `overview.svg`: vector figure with editable text, derived from draw.io XML by `build_figure.py`.
+- `overview.svg`: vector figure with editable text, derived from draw.io XML.
 - `overview.pdf`: vector export with embedded TrueType font.
-- `overview.png`: 4000px-wide preview/export; `paper-scale.png` is the reduced-width inspection view.
-- `build_figure.py`: generator plus limited XML-to-vector renderer, using Matplotlib.
+- `overview.png`: 4000px-wide preview/export.
+- The original Matplotlib renderer and reduced-width inspection view are archived.
 - No draw.io desktop CLI was available; exports use the documented XML renderer. Native draw.io editor layout has not been separately screenshot-tested, so minor text-wrap differences may occur when editing. Geometry and all textual content are preserved in XML.
 - The diagram uses the default H=3/M=1 layout; it does not expand the optional multiple-background loop or full optimizer internals.
 

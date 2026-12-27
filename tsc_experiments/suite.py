@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import fcntl
 import os
 from pathlib import Path
 import subprocess
 import sys
 import time
 
-from .common import ROOT, read_json, write_json, validate_config
+from .checkpoints import checkpoint_path
+from .common import ROOT, atomic_json, read_json, write_json, validate_config
 
 
 def make_plan(spec_path, output, model=None):
@@ -98,7 +100,7 @@ def make_plan(spec_path, output, model=None):
     plan = {
         "spec": spec,
         "jobs": jobs,
-        "note": "One GPU per LLM job; counterfactual workers only use CPU. Final checkpoints only.",
+        "note": "One GPU per LLM job; counterfactual workers only use CPU. Evaluate final checkpoints only.",
     }
     if (out / "plan.json").exists() and read_json(out / "plan.json") != plan:
         raise ValueError("Existing plan differs; use a new output directory")
@@ -106,7 +108,7 @@ def make_plan(spec_path, output, model=None):
     return plan
 
 
-def command(job):
+def command(job, resume=False):
     cmd = [
         sys.executable,
         str(ROOT / "scripts/tsc_experiment.py"),
@@ -116,6 +118,8 @@ def command(job):
         "--output",
         job["output"],
     ]
+    if resume and job["kind"] == "train" and checkpoint_path(job["output"]).is_file():
+        cmd.append("--resume")
     if job.get("match_wall_to"):
         cmd += ["--match-wall-to", job["match_wall_to"]]
     if job["kind"] == "evaluate":
@@ -138,11 +142,48 @@ def command(job):
     return cmd
 
 
-def execute(plan, output, gpus):
+def recover_jobs(jobs, status, out):
+    # Retry only incomplete jobs. Never move a live worker's output.
+    for name, entry in status.items():
+        if entry["state"] == "running":
+            try:
+                os.kill(entry["pid"], 0)
+            except ProcessLookupError:
+                continue
+            raise RuntimeError(f"Worker still running: {name}")
+    for name, job in jobs.items():
+        parent = "train" if job["kind"] == "train" else "evaluation"
+        if Path(job["output"]).resolve().parent != out.resolve() / parent or Path(name).name != name:
+            raise ValueError(f"Invalid job path for this suite: {name}")
+    complete = {}
+    for name, job in jobs.items():
+        path = Path(job["output"])
+        done = path / ("summary.json" if job["kind"] == "train" else "metrics.json")
+        if done.is_file() and (path / "manifest.json").is_file():
+            complete[name] = {**status.get(name, {}), "state": "complete", "exit_code": 0}
+        elif status.get(name, {}).get("state") == "complete":
+            raise RuntimeError(f"Completed job missing results: {name}")
+        elif path.exists() and not (job["kind"] == "train" and checkpoint_path(path).exists()):
+            # Interrupted before the first commit. Preserve the attempt outside report scans.
+            archive = out / ".interrupted" / f"{name}-{time.time_ns()}"
+            archive.parent.mkdir(exist_ok=True)
+            path.rename(archive)
+    return complete
+
+
+def execute(plan, output, gpus, resume=False):
     out = Path(output)
+    with (out / ".suite.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return _execute(plan, out, gpus, resume)
+
+
+def _execute(plan, out, gpus, resume):
     status_path = out / "status.json"
     status = read_json(status_path) if status_path.exists() else {}
     jobs = {j["id"]: j for j in plan["jobs"]}
+    if resume:
+        status = recover_jobs(jobs, status, out)
     # A stale process status after interruption needs explicit inspection, not a silent overwrite.
     stale = [name for name, value in status.items() if value.get("state") == "running"]
     if stale:
@@ -150,7 +191,7 @@ def execute(plan, output, gpus):
             f"Inspect interrupted jobs {stale}; preserve/rename outputs and remove stale status entries manually"
         )
     available, active, cpu_busy = list(gpus), {}, False
-    if not available and any(j["gpu"] for j in jobs.values()):
+    if not available and any(j["gpu"] for name, j in jobs.items() if name not in status):
         raise ValueError("GPU jobs need --gpus, e.g. --gpus 0 1 2 3 4 5 6 7")
     try:
         while True:
@@ -176,7 +217,7 @@ def execute(plan, output, gpus):
                 env.setdefault("OMP_NUM_THREADS", "1")
                 env.setdefault("TOKENIZERS_PARALLELISM", "false")
                 try:
-                    cmd = command(job)
+                    cmd = command(job, resume)
                     process = subprocess.Popen(
                         cmd, env=env, stdout=log, stderr=subprocess.STDOUT, cwd=ROOT
                     )
@@ -195,6 +236,7 @@ def execute(plan, output, gpus):
                     "gpu": gpu,
                     "command": cmd,
                 }
+                atomic_json(status_path, status)
                 print(
                     f"Started {name} on {gpu if gpu is not None else 'CPU'}", flush=True
                 )
@@ -212,7 +254,7 @@ def execute(plan, output, gpus):
                 else:
                     available.append(gpu)
                 print(f"Finished {name}: {code}", flush=True)
-            write_json(status_path, status)
+            atomic_json(status_path, status)
             if not active and len(status) == len(jobs):
                 break
             time.sleep(0.25)
@@ -220,7 +262,7 @@ def execute(plan, output, gpus):
         for process, _, log in active.values():
             process.terminate()
             log.close()
-        write_json(status_path, status)
+        atomic_json(status_path, status)
     failed = [name for name, value in status.items() if value["state"] != "complete"]
     if failed:
         raise RuntimeError(f"Failed/blocked jobs: {failed}; inspect {out / 'logs'}")

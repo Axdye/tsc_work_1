@@ -6,7 +6,7 @@ import math
 import statistics
 import time
 
-from .branches import branch_return, score_slice, score_trajectory, step_reward
+from .branches import branch_return, score_slice, score_trajectory
 from .common import PHASES, returns_to_go, standardize
 from .environment import cluster_features, prompt
 
@@ -41,6 +41,15 @@ class StateClusters:
                 break
             centers = updated
         self.centers = updated
+
+    @classmethod
+    def restore(cls, np, parameters):
+        obj = cls.__new__(cls)
+        obj.np = np
+        obj.mean, obj.scale, obj.centers = (
+            np.asarray(parameters[key], dtype=float) for key in ("mean", "scale", "centers")
+        )
+        return obj
 
     def assign(self, x, centers):
         return ((x[:, None, :] - centers) ** 2).sum(axis=2).argmin(axis=1)
@@ -285,6 +294,7 @@ class Collector:
                 env.restore(snapshot)
             # A fixed candidate (index zero) advances the visited trajectory.
             env.step(actions[0])
+            self.prefix.append(actions[0])
             for i in range(n):
                 buckets = {}
                 for k, group in enumerate(candidates):

@@ -37,6 +37,28 @@ class GRPOUpdater:
         self.random = random.Random(config["seed"])
         self.optimizer_steps = 0
 
+    def state_dict(self):
+        return {
+            "trainable": {name: p.detach().cpu() for name, p in self.p.model.named_parameters()
+                          if p.requires_grad},
+            "optimizer": self.optimizer.state_dict(),
+            "steps": self.optimizer_steps,
+            "shuffle": self.random.getstate(),
+        }
+
+    def load_state_dict(self, state):
+        import torch
+
+        params = {name: p for name, p in self.p.model.named_parameters() if p.requires_grad}
+        if list(params) != list(state["trainable"]):
+            raise ValueError("Checkpoint trainable parameters do not match the policy")
+        with torch.no_grad():
+            for name, p in params.items():
+                p.copy_(state["trainable"][name])
+        self.optimizer.load_state_dict(state["optimizer"])
+        self.optimizer_steps = state["steps"]
+        self.random.setstate(state["shuffle"])
+
     def update(self, rows):
         import torch
 
