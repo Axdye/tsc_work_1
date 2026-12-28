@@ -40,6 +40,50 @@ CUDA_VISIBLE_DEVICES=0 python scripts/tsc_experiment.py train \
 
 在 `training.jsonl` 核对合法回复率、有效交通优势比例、快照复跑次数、留一与均匀基线的信用均值、簇锐度和回退率、RMS 裁剪率，以及生成、更新和分支耗时。失配时采集器会报错。`rollouts.jsonl` 保存实际回复 token、相位、候选分支回报和训练优势。`clusters.json` 保存冻结的标准化器和质心。分析生成长度与可执行相位时应同时查看非法输出率。
 
+## 论文 SFT 初始化
+
+按论文第三章，先由基座自生成回复并通过 CityFlow 评分，筛选后训练一份共享 LoRA。以下命令在配置了 CUDA 和 BF16 的服务器上执行，使用同一份本地模型和同一个 Python 环境。每次首次运行使用空输出目录。
+
+### 仅生成数据
+
+```bash
+export TSC_MODEL=/data/models/Qwen3.5-0.8B
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+CUDA_VISIBLE_DEVICES=0 python scripts/tsc_experiment.py sft-data \
+  --config configs/credit_main.json --set model="$TSC_MODEL" \
+  --set local_files_only=true --max-samples 512 --output outputs/sft-data
+```
+
+执行到这里即可检查数据，不会更新参数。只使用 Synthetic8000 前 2700 秒。每一步都从决策前快照分支，固定其余路口当步的 MaxPressure 动作，目标路口执行候选相位，随后全网由 MaxPressure 续跑。主轨迹始终执行 MaxPressure。SFT 按整个前瞻时域的全网负排队累计值打分，取未折扣和。GRPO 沿用原来的折扣配置。
+
+论文未指定的采样细节采用以下默认值。
+
+- 预热后遍历能容纳完整前瞻的决策时刻，跳过无车路口。正式配置最多 81 个时刻，每个路口状态用同一在线提示独立采样 4 条回复。可用 `--steps` 和 `--candidates` 调整。只保留有中文说明、唯一合法末尾相位标签且未截断的回复。
+- 复用同一快照下四个相位的仿真得分，每个状态只从模型实际生成的合法回复中取最高分，平局用固定种子抽取。相位得分不能验证文字理由是否正确。
+- 按路口和输出相位分组，组内优先保留相对该状态四相位平均回报提升大的样本，逐轮从各非空组取一条。默认最多保留 512 条，样本不足时不重复填充。这个上限控制落盘条数，生成尝试数另计。
+- `selected.jsonl.gz` 保存提示、原回复、精确 token、相位及评分。`summary.json` 含实际条数、分组覆盖、字节数和校验摘要。需要全量候选时另加 `--save-candidates`。正式采样要求覆盖全部路口和全部四类相位，不要求每个路口都有四相位。失败时查看 `sampling.json`，调整采样参数后换空目录重跑。
+
+### 在服务器上训练与对照
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python scripts/tsc_experiment.py sft \
+  --data-run outputs/sft-data --epochs 1 --learning-rate 2e-5 --output outputs/sft
+python scripts/tsc_experiment.py suite --model "$TSC_MODEL" \
+  --sft-run outputs/sft --output outputs/work2-sft
+```
+
+第一条读取采样时保存的配置与 token，按完整回复 token 的交叉熵更新 LoRA，提示不计损失。默认训练 1 轮，学习率 `2e-5`，其余优化设置复用采样配置。数据生成、SFT 训练耗时与回复数单独报告，不占每组后续 GRPO 的 30,720 条回复预算。两个前置阶段可独立重用，阶段内部无断点。脚本测试数据无法用于训练。
+
+第二条只写计划。正式执行时在第二条后加 `--execute --gpus 0` 或指定多卡。默认规格共 87 个作业，包含未微调基座和纯 SFT 的独立评测。各 GRPO 组加载同一份可训练 LoRA，KL 仍参考禁用 LoRA 的初始基座。CoLight、规则策略和未微调基座保持不变。计划和训练配置固定 SFT 路径及权重摘要，续跑时保留原目录。
+
+单独启动 GRPO 可用以下命令。
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python scripts/tsc_experiment.py train \
+  --config configs/credit_main.json --set model="$TSC_MODEL" --set local_files_only=true \
+  --sft-run outputs/sft --output outputs/full-from-sft
+```
+
 ## 正式实验与等墙钟对照
 
 ```bash

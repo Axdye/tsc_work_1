@@ -13,7 +13,7 @@ from .checkpoints import checkpoint_path
 from .common import ROOT, atomic_json, read_json, write_json, validate_config
 
 
-def make_plan(spec_path, output, model=None):
+def make_plan(spec_path, output, model=None, sft_run=None):
     spec_path, out = Path(spec_path).resolve(), Path(output).resolve()
     spec = read_json(spec_path)
     base = read_json(spec_path.parent / spec["base_config"])
@@ -21,6 +21,13 @@ def make_plan(spec_path, output, model=None):
         base["model"] = model
     out.mkdir(parents=True, exist_ok=True)
     jobs = []
+    baselines = list(spec["baselines"])
+    init = None
+    if sft_run:
+        from .sft import initialization
+
+        init = initialization(sft_run, base)
+        baselines.append("sft")
     variants = dict(spec["variants"])
     if spec.get("wall_match"):
         if "full" not in variants or "trajectory" not in variants:
@@ -29,6 +36,8 @@ def make_plan(spec_path, output, model=None):
     for variant, changes in variants.items():
         for seed in spec["train_seeds"]:
             config = validate_config({**base, **changes, "seed": seed})
+            if init and config["method"] != "colight":
+                config["sft_init"] = init
             config_path = out / "configs" / f"{variant}-s{seed}.json"
             if config_path.exists() and read_json(config_path) != config:
                 raise ValueError(
@@ -77,7 +86,7 @@ def make_plan(spec_path, output, model=None):
                     )
     for dataset in spec["test_datasets"]:
         for seed in spec["eval_seeds"]:
-            for policy in spec["baselines"]:
+            for policy in baselines:
                 config_path = out / "configs" / "baseline.json"
                 # Baseline evaluation shares EXACTLY the base timing and road/flow data.
                 write_json(config_path, validate_config(base))
@@ -86,11 +95,12 @@ def make_plan(spec_path, output, model=None):
                         "id": f"eval-{policy}-{dataset}-e{seed}",
                         "kind": "evaluate",
                         "depends": [],
-                        "gpu": policy == "llm",
+                        "gpu": policy in ("llm", "sft"),
+                        **({"sft_init": init} if policy == "sft" else {}),
                         "config": str(config_path),
                         "dataset": dataset,
                         "seed": seed,
-                        "policy": policy,
+                        "policy": "llm" if policy == "sft" else policy,
                         "method_label": "llm-base" if policy == "llm" else policy,
                         "output": str(
                             out / "evaluation" / f"{policy}-{dataset}-e{seed}"
@@ -99,6 +109,7 @@ def make_plan(spec_path, output, model=None):
                 )
     plan = {
         "spec": spec,
+        **({"sft_init": init} if init else {}),
         "jobs": jobs,
         "note": "One GPU per LLM job; counterfactual workers only use CPU. Evaluate final checkpoints only.",
     }
@@ -133,6 +144,10 @@ def command(job, resume=False):
             "--method-label",
             job["method_label"],
         ]
+        if "sft_init" in job:
+            from .sft import checked_adapter
+
+            cmd += ["--adapter", checked_adapter(job["sft_init"], read_json(job["config"]))]
         if "train_output" in job:
             summary = read_json(Path(job["train_output"]) / "summary.json")
             adapter = summary["final_adapter"]

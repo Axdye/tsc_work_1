@@ -8,13 +8,14 @@
 |---|---|---|
 | 配置与运行 | [common.py](../tsc_experiments/common.py)、[runner.py](../tsc_experiments/runner.py) | 配置校验、训练窗口、验证切分、闭环评测和运行清单 |
 | 交通环境 | [environment.py](../tsc_experiments/environment.py)、[upstream.py](../tsc_experiments/upstream.py) | 路网与相位观测、快照恢复、LLMLight 规则控制器和上游指标 |
+| 论文监督微调 | [sft.py](../tsc_experiments/sft.py) | 自生成、物理分支评分、路口和相位均衡、回复交叉熵与共享权重校验 |
 | 策略与更新 | [policy.py](../tsc_experiments/policy.py)、[trainer.py](../tsc_experiments/trainer.py) | 模型加载、相位解析、LoRA 和 GRPO 更新 |
 | 信用分配 | [credit.py](../tsc_experiments/credit.py)、[branches.py](../tsc_experiments/branches.py) | 采集联合动作、反事实分支评分、经验基线和训练优势 |
 | 学习基线 | [colight.py](../tsc_experiments/colight.py) | 与主实验观测和训练时段对齐的 CoLight 风格 Double DQN |
 | 恢复 | [checkpoints.py](../tsc_experiments/checkpoints.py)、[suite.py](../tsc_experiments/suite.py) | 训练窗口断点、实验计划、作业调度与重试 |
 | 指标与诊断 | [inlet.py](../tsc_experiments/inlet.py)、[visualization.py](../tsc_experiments/visualization.py)、[diagnostics.py](../tsc_experiments/diagnostics.py) | 逐次进出记录、ATT 复算、配对汇总、可视化和续跑策略对比 |
 
-默认套件生成 9 个训练作业和 72 个评测作业。训练覆盖 Full、Trajectory、RTG、Joint、CF-only、Uniform、H1、CoLight 和等墙钟 Trajectory。评测另含 FixedTime、MaxPressure 与未微调基座。它们共同构成当前论文的对照与消融。
+默认套件生成 9 个训练作业和 72 个评测作业。指定 `--sft-run` 后另有 6 个纯 SFT 评测作业，数据生成和 SFT 训练在套件前各运行一次。训练覆盖 Full、Trajectory、RTG、Joint、CF-only、Uniform、H1、CoLight 和等墙钟 Trajectory。评测另含 FixedTime、MaxPressure 与未微调基座。它们共同构成当前论文的对照与消融。
 
 ## 依赖与验证
 

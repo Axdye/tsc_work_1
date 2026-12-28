@@ -24,6 +24,10 @@ python scripts/tsc_experiment.py evaluate --policy maxpressure \
 python scripts/tsc_experiment.py audit --run outputs/jinan2-smoke
 ```
 
+## 论文 SFT 分支
+
+服务器按 [SFT 数据生成、训练和评测步骤](docs/CREDIT_EXPERIMENTS.md#论文-sft-初始化) 执行。先用 `sft-data` 从训练路网采集并筛选最多 512 条自生成回复，再用 `sft` 单独训练 LoRA。给 `suite` 传入 `--sft-run` 后，套件会添加纯 SFT 对照，所有 GRPO 组从同一份 LoRA 开始。下方不带该选项的命令保留原始基座初始化。
+
 ## 正式实验
 
 ```bash

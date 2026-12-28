@@ -14,12 +14,27 @@ from tsc_experiments.common import configuration, read_json, validate_config
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
+    s = sub.add_parser("sft-data", help="Generate and score SFT replies without training")
+    s.add_argument("--config", default=str(ROOT / "configs/credit_main.json"))
+    s.add_argument("--set", action="append", default=[], metavar="KEY=JSON")
+    s.add_argument("--output", required=True)
+    s.add_argument("--candidates", type=int, default=4, help="Replies per intersection state")
+    s.add_argument("--max-samples", type=int, default=512, help="Total retained after balancing")
+    s.add_argument("--save-candidates", action="store_true", help="Include full candidate log")
+    s.add_argument("--steps", type=int, help="Decision times after warmup (default: all fitting)")
+    s.add_argument("--scripted", action="store_true", help="CPU sampling check, no learned adapter")
+    s = sub.add_parser("sft", help="Fine-tune one LoRA on completed sft-data output")
+    s.add_argument("--data-run", required=True, help="Directory produced by sft-data")
+    s.add_argument("--output", required=True)
+    s.add_argument("--epochs", type=int, default=1)
+    s.add_argument("--learning-rate", type=float, default=2e-5, help="SFT optimizer only")
     for name in ("train", "evaluate"):
         s = sub.add_parser(name)
         s.add_argument("--config", default=None if name == "train" else str(ROOT / "configs/credit_smoke.json"))
         s.add_argument("--set", action="append", default=[], metavar="KEY=JSON")
         s.add_argument("--output", required=True)
         if name == "train":
+            s.add_argument("--sft-run", help="Initialize from a completed sft output directory")
             s.add_argument("--resume", action="store_true", help="Resume latest window in --output")
             s.add_argument("--match-wall-to", help="Summary.json for the full run with the same seed")
             s.add_argument(
@@ -42,6 +57,7 @@ def main():
     s.add_argument("--spec", default=str(ROOT / "configs/credit_suite.json"))
     s.add_argument("--output", required=True)
     s.add_argument("--model")
+    s.add_argument("--sft-run", help="Share one SFT initialization and evaluate it separately")
     s.add_argument("--resume", action="store_true", help="Retry interrupted suite jobs with --execute")
     s.add_argument("--gpus", nargs="*", default=[])
     s.add_argument(
@@ -69,11 +85,28 @@ def main():
     s.add_argument("--scripted", action="store_true")
     s.add_argument("--training-run", help="Full-method training directory with final adapter and clusters")
     args = parser.parse_args()
-    if args.command == "train":
+    if args.command == "sft-data":
+        from tsc_experiments.sft import generate_data
+
+        result = generate_data(
+            configuration(args.config, args.set), args.output, candidates=args.candidates,
+            max_samples=args.max_samples, steps=args.steps,
+            save_candidates=args.save_candidates, scripted=args.scripted,
+        )
+    elif args.command == "sft":
+        from tsc_experiments.sft import train_sft
+
+        result = train_sft(args.data_run, args.output, epochs=args.epochs,
+                           learning_rate=args.learning_rate)
+    elif args.command == "train":
         from tsc_experiments.runner import train
 
         default_config = Path(args.output) / "config.json" if args.resume else ROOT / "configs/credit_smoke.json"
         config = configuration(args.config or default_config, args.set)
+        if args.sft_run:
+            from tsc_experiments.sft import initialization
+
+            config["sft_init"] = initialization(args.sft_run, config)
         if args.match_wall_to:
             if config["method"] != "trajectory" or args.scripted:
                 parser.error("--match-wall-to is for learned Trajectory-GRPO")
@@ -81,6 +114,7 @@ def main():
             summary = read_json(reference)
             reference_config = read_json(reference.parent / "config.json")
             if (summary.get("scripted") or reference_config["method"] != "counterfactual"
+                    or config.get("sft_init") != reference_config.get("sft_init")
                     or config["seed"] != reference_config["seed"]):
                 parser.error("Wall-clock reference must be the trained counterfactual run with the same seed")
             config.update(max_wall_seconds=summary["wall_seconds"], max_responses=0,
@@ -111,8 +145,10 @@ def main():
             parser.error("suite --resume requires --execute")
         if args.resume:
             plan = read_json(Path(args.output) / "plan.json")
+            if args.sft_run and plan.get("sft_init", {}).get("run") != str(Path(args.sft_run).resolve()):
+                parser.error("suite --resume requires the original SFT run")
         else:
-            plan = make_plan(args.spec, args.output, args.model)
+            plan = make_plan(args.spec, args.output, args.model, args.sft_run)
         result = (
             execute(plan, args.output, args.gpus, args.resume)
             if args.execute

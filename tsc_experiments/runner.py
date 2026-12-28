@@ -210,6 +210,13 @@ def _train(config, out, scripted, resume):
     started = time.perf_counter()
     if resume and (out / "summary.json").exists():
         raise ValueError("Training already completed")
+    init = config.get("sft_init")
+    if init:
+        from .sft import checked_adapter
+
+        if scripted or config["method"] == "colight":
+            raise ValueError("Only learned language policies can use an SFT initialization")
+        adapter = checked_adapter(init, config)
     saved = load_window(out, config, scripted) if resume else None
     if not resume:
         write_json(out / "config.json", config)
@@ -238,7 +245,8 @@ def _train(config, out, scripted, resume):
 
         torch.manual_seed(config["seed"])
         torch.cuda.manual_seed_all(config["seed"])
-        policy = LLMPolicy(config, trainable=True)
+        policy = (LLMPolicy(config, trainable=True, adapter=adapter) if init
+                  else LLMPolicy(config, trainable=True))
         updater = GRPOUpdater(policy, config)
         model_info = {
             "class": type(policy.model).__name__,
